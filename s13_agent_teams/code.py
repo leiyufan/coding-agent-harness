@@ -20,17 +20,21 @@ Need: pip install anthropic python-dotenv + .env with ANTHROPIC_API_KEY
     .worktrees/   optional task-bound working directories
 """
 
-import fcntl
 import json
 import os
+import queue
 import random
 import re
 import secrets
-import select
 import subprocess
 import sys
 import threading
 import time
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 from contextlib import contextmanager
 from dataclasses import dataclass, asdict, field
 from pathlib import Path
@@ -75,7 +79,12 @@ def task_store_lock():
         if depth == 0:
             TASKS_DIR.mkdir(parents=True, exist_ok=True)
             handle = TASK_LOCK_PATH.open("a+", encoding="utf-8")
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            handle.seek(0)
+            if fcntl is not None:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            elif os.name == "nt":
+                import msvcrt
+                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
             _task_store_state.handle = handle
         _task_store_state.depth = depth + 1
         try:
@@ -84,11 +93,15 @@ def task_store_lock():
             _task_store_state.depth -= 1
             if _task_store_state.depth == 0:
                 handle = _task_store_state.handle
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                handle.seek(0)
+                if fcntl is not None:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                elif os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
                 handle.close()
                 del _task_store_state.handle
-
-
+                
 def advance_assignment_version(owner: str):
     """Invalidate old approvals without clearing an explicit plan requirement."""
     with task_lock:
@@ -1648,7 +1661,7 @@ TEAM_TOOLS = [
          "type": "object",
          "properties": {
              "name": {"type": "string",
-                      "pattern": "^(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+                      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
                       "maxLength": 64},
              "task_id": {"type": "string"}},
          "required": ["name", "task_id"],
@@ -1847,7 +1860,31 @@ def print_last_assistant_message(history: list):
             print(block.get("text", ""))
 
 
+_stdin_queue: queue.Queue[str | None] = queue.Queue()
+_stdin_started = False
+
+
+def _ensure_stdin_reader():
+    global _stdin_started
+    if _stdin_started:
+        return
+    _stdin_started = True
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(errors="replace")
+
+    def _reader():
+        while True:
+            line = sys.stdin.readline()
+            if line == "":
+                _stdin_queue.put(None)
+                break
+            _stdin_queue.put(line.rstrip("\n"))
+
+    threading.Thread(target=_reader, daemon=True).start()
+
+
 def wait_for_cli_event() -> tuple[str, str | None]:
+    _ensure_stdin_reader()
     prompt_visible = False
     while True:
         if BUS.peek("lead"):
@@ -1857,13 +1894,13 @@ def wait_for_cli_event() -> tuple[str, str | None]:
         if not prompt_visible:
             print("s13 >> ", end="", flush=True)
             prompt_visible = True
-        readable, _, _ = select.select([sys.stdin], [], [], 0.25)
-        if readable:
-            line = sys.stdin.readline()
-            if line == "":
+        try:
+            line = _stdin_queue.get(timeout=0.25)
+            if line is None:
                 return "quit", None
-            return "user", line.rstrip("\n")
-
+            return "user", line
+        except queue.Empty:
+            continue
 
 if __name__ == "__main__":
     print("s13: agent teams")

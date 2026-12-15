@@ -2,6 +2,8 @@
 
 [English](./README.md) | [中文](./README-zh.md) | [日本語](./README-ja.md)
 
+> 📐 **完整架构图解与面试考点总结（S08–S13）**：查看 [HARNESS_ARCHITECTURE.md](./HARNESS_ARCHITECTURE.md)
+
 ## Agency 来自模型，Agent 产品 = 模型 + Harness
 
 在讨论代码之前，先把一件事说清楚。

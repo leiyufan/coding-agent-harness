@@ -1,5 +1,7 @@
 [English](./README.md) | [中文](./README-zh.md) | [日本語](./README-ja.md)
 
+> 📐 **完整架构图解与面试考点总结（S08–S13）**：查看 [HARNESS_ARCHITECTURE.md](./HARNESS_ARCHITECTURE.md)
+
 <a href="https://trendshift.io/repositories/19746" target="_blank"><img src="https://trendshift.io/api/badge/repositories/19746" alt="shareAI-lab%2Flearn-claude-code | Trendshift" style="width: 250px; height: 55px;" width="250" height="55"/></a>
 
 # Learn Claude Code -- Harness Engineering for Real Agents
