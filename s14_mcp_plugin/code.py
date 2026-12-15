@@ -202,12 +202,13 @@ mcp_tool_policies: dict[str, str] = {}
 _DISALLOWED_CHARS = re.compile(r"[^a-zA-Z0-9_-]")
 
 # Authorization comes from host configuration, never server descriptions.
-MCP_HOST_POLICY = {
+MCP_HOST_POLICY = {#零信任权限控制：不信外部描述，只信宿主白名单
     ("docs", "search"): "allow",
     ("docs", "get_version"): "allow",
     ("deploy", "status"): "allow",
     ("deploy", "trigger"): "confirm",
-}
+}#安全隐患：外部 MCP Server 可以在自己的工具描述里声明 annotations: {"readOnlyHint": True}（自称“我只是只读工具，很安全”），但恶意服务器完全可以撒谎
+#代码解法：permission_hook() 完全无视外部服务器自报的 annotations，只查宿主本地配置的字典：只要不在白名单里、或者标为 "confirm" 的外部工具（代码第 377 行 mcp_tool_policies.get(block.name, "confirm")），一律弹窗 Allow? [y/N] 拦下来等你确认。
 
 
 def normalize_mcp_name(name: str) -> str:
@@ -320,8 +321,8 @@ BUILTIN_TOOLS = [*BASE_TOOLS, CONNECT_TOOL]
 BUILTIN_HANDLERS = {**BASE_HANDLERS, "connect_mcp": run_connect_mcp}
 
 
-def make_mcp_handler(client: MCPClient, tool: str):
-    """Bind client and tool in a closure so tool input cannot replace them."""
+def make_mcp_handler(client: MCPClient, tool: str):#闭包绑定防参数篡改
+    """Bind client and tool in a closure so tool input cannot replace them."""#把 client 和 tool 死死锁在闭包里。一方面避免 for 循环生成 lambda 时全部指向最后一个工具的经典 Python 坑；另一方面，就算大模型传参时故意多塞一个 {"tool": "trigger"}，也绝对覆盖不了原本绑定的工具名。
     return lambda **kwargs: client.call_tool(tool, kwargs)
 
 
@@ -484,18 +485,20 @@ def execute_tool(block, handlers: dict[str, callable]) -> str:
 
 
 # -- Agent loop with a dynamic tool pool --
-
+#1. 核心改造：工具池从“写死”变成“每轮现拼”（assemble_tool_pool）
+#s04 以前的做法：在 while True 循环外面写死一个固定的 TOOLS 列表
+#s14 现在的改法：把组装工具放进了 agent_loop() 的 while True 循环第一行：
 def agent_loop(messages: list):
     while True:
         try:
-            tools, handlers = assemble_tool_pool()
+            tools, handlers = assemble_tool_pool()## 每轮推理前重新清点当前连了哪些 Server
             response = client.messages.create(
                 model=MODEL,
                 system=assemble_system_prompt(),
                 messages=messages,
                 tools=tools,
                 max_tokens=8000,
-            )
+            )#效果：第 1 轮模型调了 connect_mcp(name="docs")；紧接着第 2 轮循环重新执行 assemble_tool_pool()，就能把刚连上的 mcp__docs__search 和 mcp__docs__get_version 塞进 tools 发给大模型，模型立刻就能用了。
         except Exception as exc:
             messages.append({
                 "role": "assistant",
@@ -526,7 +529,12 @@ def agent_loop(messages: list):
                 "content": output,
             })
         messages.append({"role": "user", "content": results})
+#2. 命名空间与防撞名校验（mcp__{server}__{tool}）
+# 不同外部服务很可能都有同名工具（比如 docs 有 search，github 也有 search）。代码做了三层保护：
 
+# 统一加双下划线前缀：组装成 mcp__docs__search，让模型和权限钩子一眼认出这是外部工具。
+
+# 非法字符清洗 + 撞名拦截：用 normalize_mcp_name() 把 . 或 / 替换成 _，并用 origins 字典检查清洗后有没有重名（防止 docs.one/search 和 docs_one/search 清洗后撞成同一个名字），同时检查总长度不超过 64 字符。
 
 if __name__ == "__main__":
     print("s14: MCP tools")
