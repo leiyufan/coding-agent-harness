@@ -98,7 +98,7 @@ python s06_subagent/code.py
 试试这些 prompt：
 
 1. `Use a subtask to find what testing framework this project uses`（子 Agent 去读文件，主 Agent 只收结论）
-2. `Delegate: read all .py files in agents/ and summarize what each one does`
+2. `Delegate: read all .py files in agents/ and summarize what each one does`#让 Agent 委派一个子任务，读取 agents/ 目录下所有 Python 文件，并总结每个文件的作用。
 3. `Use a task to create s06_subagent/example/string_tools.py with a slugify(text: str) function, then verify it from the parent agent`
 
 观察重点：是否出现 `[Subagent started]` / `[Subagent done]`？子 Agent 的工具调用是否以 `[sub] ...` 输出？父 Agent 是否只接收到 `task` 返回的最终文本？

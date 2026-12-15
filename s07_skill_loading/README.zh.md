@@ -55,7 +55,7 @@ skills/
 ### 扫描技能
 
 ```python
-class SkillLoader:
+class SkillLoader:#定义一个类，名字叫 SkillLoader它的职责是管理技能：扫描技能,保存技能,信息展,技能目录。根据名字加载完整技能。可以把它理解成一个技能管理器。
     def scan(self):
         self.skills.clear()
         skills_root = self.skills_dir.resolve()

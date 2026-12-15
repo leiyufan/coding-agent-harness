@@ -175,98 +175,105 @@ class TaskStore:
         )
         self.save(task)
         return task
-
-    def save(self, task: Task) -> None:
-        self._path(task.id, create_root=True).write_text(
-            json.dumps(asdict(task), indent=2),
-            encoding="utf-8",
+#TaskStore 的读写与列表方法
+    def save(self, task: Task) -> None:#把任务对象覆盖写入硬盘第 1 行 def save(self, task: Task) -> None:：接收一个 Task 对象（比如刚修改了 status 或 blockedBy 的任务），无返回值（None）。
+        self._path(task.id, create_root=True).write_text(#self._path(task.id, create_root=True)：根据 task.id 算出文件路径（如 .tasks/task_a1b2c3d4.json），create_root=True 确保 .tasks/ 目录存在。
+            json.dumps(asdict(task), indent=2),#asdict(task)：把 Task 数据类转成普通字典{"id": ..., "subject": ..., ...}。
+            encoding="utf-8",#json.dumps(..., indent=2)：把字典序列化成缩进 2 格的漂亮 JSON 字符串。
         )
+#.write_text(..., encoding="utf-8")：覆盖写入该 .json 文件（与 create() 里的 "x" 模式不同，更新状态必须允许覆盖原文件）。
 
-    def load(self, task_id: str) -> Task:
-        data = json.loads(self._path(task_id).read_text(encoding="utf-8"))
-        task = Task(**data)
-        if task.id != task_id:
+    def load(self, task_id: str) -> Task:#load()：从硬盘读取 JSON 还原成 Task 对象，接收任务 ID 字符串，返回一个 Task 对象。
+        data = json.loads(self._path(task_id).read_text(encoding="utf-8"))#先用 _path(task_id) 校验 ID 格式并拿到路径，再用 .read_text() 读出文件内容，最后用 json.loads() 解析成 Python 字典 data
+        task = Task(**data)#**data 是字典解包，把字典里的 6 个键值对（id=..., subject=..., status=... 等）自动对应填进 Task 类的 6 个属性里，生成一个 Task 实例。
+        if task.id != task_id:#防止有人手动改坏了文件内容，导致文件内部的 "id" 字段和文件名不一致；不一致直接抛 ValueError
             raise ValueError(f"Task file ID does not match {task_id}")
-        if task.status not in ("pending", "in_progress", "completed"):
+        if task.status not in ("pending", "in_progress", "completed"):#if task.status not in ("pending", "in_progress", "completed"):：校验状态值合法性，防止出现非法状态字符串。
             raise ValueError(f"Invalid task status: {task.status}")
-        return task
+        return task#return task：返回校验通过的 Task 对象
 
-    def list(self) -> list[Task]:
-        if not self.directory.exists():
-            return []
-        root = self._root()
-        return [self.load(path.stem)
-                for path in sorted(root.glob("task_*.json"))]
+    def list(self) -> list[Task]:#扫描并加载所有任务不接收外部参数，返回一个装满 Task 对象的列表。
+        if not self.directory.exists():#如果一次任务都还没创建过
+            return []#.tasks/ 文件夹还不存在，直接返回空列表 []，不报错
+        root = self._root()#拿到 .tasks/ 的安全绝对路径
+        return [self.load(path.stem)#self.load(path.stem)：逐个加载成 Task 对象，组成列表返回。
+                for path in sorted(root.glob("task_*.json"))]#root.glob("task_*.json")：找出目录下所有以 task_ 开头、.json 结尾的文件。sorted(...)：按文件名字母顺序排好path.stem：去掉 .json 后缀的纯文件名（例如 task_a1b2c3d4.json 的 .stem 就是 "task_a1b2c3d4"）
+
+#全局实例与转发函数
+TASKS = TaskStore(TASKS_DIR)#TASKS = TaskStore(TASKS_DIR)：实例化一个全局唯一的任务仓库对象 TASKS，绑定到 .tasks 目录。
 
 
-TASKS = TaskStore(TASKS_DIR)
-
-
-def create_task(subject: str, description: str = "") -> Task:
+def create_task(subject: str, description: str = "") -> Task:#create_task(subject, description="")：接收任务标题和可选描述，转发调用 TASKS.create(...)，返回新建的 Task 对象。
     return TASKS.create(subject, description)
 
 
-def update_task(task_id: str, addBlockedBy: list[str]) -> Task:
+def update_task(task_id: str, addBlockedBy: list[str]) -> Task:#接收目标任务 ID 和前置依赖 ID 列表（注意这里参数名叫驼峰 addBlockedBy，是为了和后面 TOOLS Schema 里的参数名保持一致），转发调用 TASKS.update_dependencies(...)
     return TASKS.update_dependencies(task_id, addBlockedBy)
 
 
-def load_task(task_id: str) -> Task:
+def load_task(task_id: str) -> Task:#转发调用 TASKS.load(task_id)，返回单个 Task 对象
     return TASKS.load(task_id)
 
 
-def list_tasks() -> list[Task]:
+def list_tasks() -> list[Task]:#转发调用 TASKS.list()，返回所有 Task 对象的列表。
     return TASKS.list()
 
 
-def get_task(task_id: str) -> str:
+def get_task(task_id: str) -> str:#先调 load_task(task_id) 拿到 Task 对象，再用 asdict(...) 转成字典，最后用 json.dumps(..., indent=2) 转成格式化的 JSON 字符串返回（因为工具返回给模型的必须是字符串 str）
     return json.dumps(asdict(load_task(task_id)), indent=2)
 
-
-def incomplete_dependencies(task: Task) -> list[str]:
-    incomplete = []
-    for dependency in task.blockedBy:
+#依赖判断函数
+def incomplete_dependencies(task: Task) -> list[str]:#接收一个 Task 对象，返回它里面还没完成的前置任务 ID 列表。
+    incomplete = []#初始化一个空列表，用来收集卡住当前任务的依赖 ID
+    for dependency in task.blockedBy:#遍历当前任务记录的所有前置依赖 ID
         try:
-            if load_task(dependency).status != "completed":
-                incomplete.append(dependency)
+            if load_task(dependency).status != "completed":#去硬盘加载这个前置任务，检查它的状态是不是 "completed"
+                incomplete.append(dependency)#只要不是已完成（比如还是 "pending" 或 "in_progress"），就执行下一行 incomplete.append(dependency) 把它记入未完成列表。
         except (FileNotFoundError, ValueError):
-            incomplete.append(dependency)
-    return incomplete
+            incomplete.append(dependency)#万一这个前置任务的 .json 文件被误删了（FileNotFoundError）或者损坏了（ValueError），也当成“未完成”处理，防止任务在依赖缺失的情况下盲目启动。
+    return incomplete#return incomplete：返回所有未完成的依赖 ID 列表
 
 
-def can_start(task_id: str) -> bool:
-    return not incomplete_dependencies(load_task(task_id))
+def can_start(task_id: str) -> bool:#接收任务 ID，返回布尔值表示现在能不能开始做。
+    return not incomplete_dependencies(load_task(task_id))#先加载任务并查出未完成依赖列表；如果列表为空 []，not [] 结果为 True（可以开始）；只要列表里还有至少一个未完成 ID，not [...] 结果为 False（不能开始）。
 
+#6 个新增工具的包装函数
+#模型调用工具时，底层调度器 execute_tool 会直接调用下面这 6 个函数，它们的返回值都是发给模型看的 str 字符串。
+#定义函数 complete_task
+def claim_task(task_id: str, owner: str = "agent") -> str:#定义函数 claim_task，用来把任务从“待办”变成“进行中，task_id: str：要认领的任务 ID（如 "task_a1b2c3d4"），由外层和run_claim_task(task_id) 传入，源头是模型调用 claim_task 工具时传的参数。
+#run_claim_task(task_id) 传入，源头是模型调用 claim_task 工具时传的参数。owner: str = "agent"：认领人的名字，默认值是 "agent"-> str：返回值类型注解，函数最终返回一个字符串，作为 tool_result 传回给模型。
+    task = load_task(task_id)#执行内容：调用 load_task(task_id)（内部执行 TASKS.load(task_id)）数据变化：去硬盘读取 .tasks/task_a1b2c3d4.json，校验 ID 格式和状态合法后，还原成一个 Task 对象赋值给变量 task
+    if task.status != "pending":#执行内容：判断当前任务的 status 属性是否不等于 "pending"（待办）。
+        return f"Task {task_id} is {task.status}, cannot claim"#只有处于 "pending" 状态的任务才允许被认领。如果它已经是 "in_progress"（别人正在做）或 "completed"（已经做完了），必须拦住，防止重复干活。
+#执行内容：如果第 3 行条件成立，直接结束函数，返回错误提示字符串（例如"Task task_a1b2c3d4 is completed, cannot claim"），不修改硬盘上的文件。
+    dependencies = incomplete_dependencies(task)#执行内容：调用 incomplete_dependencies(task)，检查 task.blockedBy 列表里的所有前置任务。
+#数据变化：dependencies 会得到一个列表，里面装着还没完成的前置任务 ID（例如 ["task_11111111"]；如果前置任务全完成了，就是空列表 []）
+    if dependencies:#执行内容：判断 dependencies 列表是否非空（在 Python 中，非空列表为 True，空列表 [] 为 False
+        return f"Blocked by: {dependencies}"#执行内容：如果第 6 行条件成立，立刻结束函数并返回"Blocked by: ['task_11111111']"，告诉模型“这个任务还被前面卡着，先去做依赖项”。
+    task.owner = owner#执行内容：把内存里 task 对象的 owner 属性从 None 改成 "agent"为什么要这样写？ 记录是谁认领了这个任务，后面调用 complete_task 时要核对认领人是不是同一个人
+    task.status = "in_progress"#执行内容：把内存里 task 对象的 status 属性从 "pending" 改成 "in_progress"（进行中）。
+    TASKS.save(task)#执行内容：调用 TASKS.save(task)，把修改后的 task 转成 JSON 覆盖写回硬盘上的 .tasks/task_a1b2c3d4.json。
+#为什么要这样写？ 把状态变更持久化到磁盘，即使程序退出或上下文压缩，这个任务的认领状态也不会丢失。
+    print(f"  [claim] {task.subject} -> in_progress (owner: {owner})")#执行内容：在终端控制台打印一行状态日志（例如[claim] Build schema -> in_progress (owner: agent)），方便你在运行窗口里看到进度变化。
+    return f"Claimed {task.id} ({task.subject})"#执行内容：返回确认字符串（例如 "Claimed task_a1b2c3d4 (Build schema)"）作为 tool_result 给模型，通知它认领成功，可以开始写代码或执行具体操作了。
 
-def claim_task(task_id: str, owner: str = "agent") -> str:
-    task = load_task(task_id)
-    if task.status != "pending":
-        return f"Task {task_id} is {task.status}, cannot claim"
-    dependencies = incomplete_dependencies(task)
-    if dependencies:
-        return f"Blocked by: {dependencies}"
-    task.owner = owner
-    task.status = "in_progress"
-    TASKS.save(task)
-    print(f"  [claim] {task.subject} -> in_progress (owner: {owner})")
-    return f"Claimed {task.id} ({task.subject})"
-
-
+#收尾与自动计算“新解锁任务
 def complete_task(task_id: str, owner: str = "agent") -> str:
     task = load_task(task_id)
-    if task.status != "in_progress":
+    if task.status != "in_progress":#两道状态与归属校验没经过 claim_task 认领的任务不能直接点完成。
         return f"Task {task_id} is {task.status}, cannot complete"
-    if task.owner != owner:
+    if task.owner != owner:#谁认领的只能由谁完成，防止越权操作。
         return f"Task {task_id} is owned by {task.owner}, not {owner}"
-    ready_before = {
+    ready_before = {#在把当前任务改成 completed 之前，先扫描一遍所有任务，用集合 {...} 记下那些“本来就已经满足全部前置依赖、随时可启动的 pending 任务 ID”（排除 blockedBy 为空的自由任务）
         candidate.id
         for candidate in list_tasks()
         if candidate.status == "pending"
         and candidate.blockedBy
         and can_start(candidate.id)
     }
-    task.status = "completed"
+    task.status = "completed"#把当前任务设为 "completed" 并调用 TASKS.save(task) 写入硬盘（必须先落盘，下一步重新扫描才会生效）
     TASKS.save(task)
-    unblocked = [candidate.subject for candidate in list_tasks()
+    unblocked = [candidate.subject for candidate in list_tasks()#再次扫描所有任务，筛选出 can_start(candidate.id) 为 True 且 candidate.id not in ready_before 的任务标题。
                  if candidate.status == "pending"
                  and candidate.blockedBy
                  and candidate.id not in ready_before
@@ -277,8 +284,8 @@ def complete_task(task_id: str, owner: str = "agent") -> str:
         message += f"\nUnblocked: {', '.join(unblocked)}"
         print(f"  [unblocked] {', '.join(unblocked)}")
     return message
-
-
+#为什么要做差集？ 排除掉“早就可以开始但一直没人领”的任务，精准找出纯粹因为当前任务刚完成才解除阻塞的后续任务
+#返回提示引导模型继续推进如果 unblocked 非空，在返回字符串末尾追加 \nUnblocked: 任务名，直接提示模型下一步该去 claim_task 认领谁
 # -- From s04: tool implementations --
 
 def run_bash(command: str) -> str:
@@ -343,21 +350,21 @@ def run_glob(pattern: str) -> str:
     except Exception as error:
         return f"Error: {error}"
 
-
-def run_create_task(subject: str, description: str = "") -> str:
+#这一组函数负责对接 TOOL_HANDLERS，把内部的 Task 对象转换成模型能看懂的纯文本：
+def run_create_task(subject: str, description: str = "") -> str:#调用 create_task 建文件后，故意返回 f"Created {task.id}: {task.subject}"——把运行时生成的 8 位随机 ID 放在最前面，方便模型下一步拿着这个 ID 调 update_task 连依赖
     task = create_task(subject, description)
     print(f"  [create] {task.subject}")
     return f"Created {task.id}: {task.subject}"
 
 
-def run_update_task(task_id: str, addBlockedBy: list[str]) -> str:
+def run_update_task(task_id: str, addBlockedBy: list[str]) -> str:#调用 update_task 写入 blockedBy 并检测死循环，返回更新后的依赖列表。
     task = update_task(task_id, addBlockedBy)
     dependencies = ", ".join(task.blockedBy) or "(none)"
     print(f"  [update] {task.subject} blockedBy: {dependencies}")
     return f"Updated {task.id} blockedBy: {dependencies}"
 
 
-def run_list_tasks() -> str:
+def run_list_tasks() -> str:#遍历所有 .json 文件，把状态映射为 [ ]（pending）、[>]（in_progress）、[x]（completed），拼出带 [owner] 和 (blockedBy: ...) 的全局看板。
     tasks = list_tasks()
     if not tasks:
         return "No tasks. Use create_task to add some."
@@ -379,7 +386,7 @@ def run_list_tasks() -> str:
         )
     return "\n".join(lines)
 
-
+#薄包装层，默认将单 Agent 身份固定传入 owner="agent"。
 def run_get_task(task_id: str) -> str:
     return get_task(task_id)
 
