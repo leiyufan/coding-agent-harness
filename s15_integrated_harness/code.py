@@ -37,6 +37,11 @@ from dataclasses import dataclass, asdict, field
 import yaml
 
 try:
+    from repo_map import build_repo_map
+except ImportError:
+    from s15_integrated_harness.repo_map import build_repo_map
+
+try:
     import fcntl
 except ImportError:  # Windows has no fcntl module.
     fcntl = None
@@ -810,7 +815,9 @@ PROMPT_SECTIONS = {
              "spawn_teammate, list_teammates, send_message, "
              "request_shutdown, request_plan, review_plan, "
              "create_worktree, "
-             "connect_mcp. MCP tools are prefixed mcp__{server}__{tool}.",
+             "connect_mcp, repo_map. Prefer repo_map first to inspect Python "
+             "codebase structure before glob/read_file. "
+             "MCP tools are prefixed mcp__{server}__{tool}.",
     "tasks": (
         "Create all task nodes first. Only after create_task returns "
         "runtime-generated IDs, use update_task with those exact IDs to add "
@@ -3059,6 +3066,14 @@ BUILTIN_TOOLS = [
      "input_schema": {"type": "object",
                       "properties": {"name": {"type": "string"}},
                       "required": ["name"]}},
+    {"name": "repo_map",
+     "description": "Extract an AST symbol map (classes & function signatures) of Python files.",
+     "input_schema": {"type": "object",
+                      "properties": {
+                          "subdir": {"type": "string",
+                                     "description": "Optional relative subdirectory to scope the scan."}
+                      },
+                      "required": []}},
 ]
 
 BUILTIN_HANDLERS = {
@@ -3083,6 +3098,7 @@ BUILTIN_HANDLERS = {
     "request_plan": run_request_plan, "review_plan": run_review_plan,
     "create_worktree": run_create_worktree,
     "connect_mcp": run_connect_mcp,
+    "repo_map": lambda subdir="": build_repo_map(WORKDIR, subdir),
 }
 
 
