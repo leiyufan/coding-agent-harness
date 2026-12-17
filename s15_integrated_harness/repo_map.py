@@ -1,5 +1,5 @@
 """AST-based repository map generator for fast codebase navigation."""
-
+import os
 import ast
 from pathlib import Path
 
@@ -28,7 +28,8 @@ def _format_args(args: ast.arguments) -> str:
 def _format_func(node: ast.FunctionDef | ast.AsyncFunctionDef, indent: str = "  ") -> str:
     prefix = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
     ret = f" -> {ast.unparse(node.returns)}" if node.returns else ""
-    return f"{indent}{prefix} {node.name}({_format_args(node.args)}){ret}"
+    end_ln = getattr(node, "end_lineno", node.lineno) or node.lineno
+    return f"{indent}{prefix} {node.name}({_format_args(node.args)}){ret}  # L{node.lineno}-L{end_ln}"
 
 
 def _extract_file_symbols(py_file: Path) -> list[str]:
@@ -43,7 +44,8 @@ def _extract_file_symbols(py_file: Path) -> list[str]:
         if isinstance(node, ast.ClassDef):
             bases = [ast.unparse(b) for b in node.bases]
             base_str = f"({', '.join(bases)})" if bases else ""
-            lines.append(f"  class {node.name}{base_str}:")
+            end_ln = getattr(node, "end_lineno", node.lineno) or node.lineno
+            lines.append(f"  class {node.name}{base_str}:  # L{node.lineno}-L{end_ln}")
             for item in node.body:
                 if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     lines.append(_format_func(item, indent="    "))
@@ -62,10 +64,11 @@ def build_repo_map(workdir: Path, subdir: str = "", max_chars: int = 8000) -> st
         return f"Error: path '{subdir}' does not exist"
 
     py_files: list[Path] = []
-    for path in sorted(target.rglob("*.py")):
-        if any(part in IGNORE_DIRS for part in path.relative_to(base).parts):
-            continue
-        py_files.append(path)
+    for dirpath, dirnames, filenames in os.walk(target):
+        dirnames[:] = sorted(d for d in dirnames if d not in IGNORE_DIRS)
+        for fname in sorted(filenames):
+            if fname.endswith(".py"):
+                py_files.append(Path(dirpath) / fname)
 
     if not py_files:
         return "(no Python files found)"

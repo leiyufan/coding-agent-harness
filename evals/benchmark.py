@@ -35,6 +35,9 @@ def load_isolated_harness(workspace: Path, enable_repo_map: bool = True, auto_ap
     mod.MAILBOX_ROOT = mod.MAILBOX_DIR.resolve()
     mod.TRANSCRIPT_DIR = workspace / ".transcripts"
     mod.TOOL_RESULTS_DIR = workspace / ".task_outputs" / "tool-results"
+    mod.MEMORY_RUNTIME.WORKDIR = workspace
+    mod.MEMORY_RUNTIME.MEMORY_DIR = workspace / ".memory"
+    mod.MEMORY_RUNTIME.MEMORY_INDEX = workspace / ".memory" / "MEMORY.md"
     mod.PROMPT_SECTIONS["workspace"] = f"Working directory: {workspace}"
 
     mod.CONSOLE.reader = (lambda _prompt="": "y") if auto_approve_bash else (lambda _prompt="": "n")
@@ -43,6 +46,7 @@ def load_isolated_harness(workspace: Path, enable_repo_map: bool = True, auto_ap
         mod.BUILTIN_TOOLS = [t for t in mod.BUILTIN_TOOLS if t["name"] != "repo_map"]
         mod.BUILTIN_HANDLERS.pop("repo_map", None)
         mod.PROMPT_SECTIONS["tools"] = mod.PROMPT_SECTIONS["tools"].replace("repo_map", "")
+        mod.PROMPT_SECTIONS.pop("navigation", None)
 
     return mod
 

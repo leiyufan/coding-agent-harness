@@ -51,10 +51,10 @@ CASES: list[EvalCase] = [
         category="bugfix",
         title="跨文件令牌桶限流器时间计算与上限溢出 Bug",
         prompt=(
-            "Fix the bugs in the 'limiter' package so that all unit tests in "
-            "'tests/test_limiter.py' pass. Call repo_map first to quickly locate "
-            "the relevant classes across the codebase instead of reading unrelated packages, "
-            "fix the implementation, and verify with python -m unittest."
+            "A rate-limiting bug was reported: burst traffic refill calculation and "
+            "token capacity capping are failing in this repository. Locate the relevant "
+            "implementation across the codebase, fix the bugs, and verify all tests pass "
+            "using `python -m unittest discover -s tests -v`."
         ),
         files={
             "limiter/__init__.py": "from .bucket import TokenBucket\nfrom .middleware import RateLimiterMiddleware\n",
@@ -77,7 +77,6 @@ CASES: list[EvalCase] = [
                 "        self.last_refill = clock.time()\n\n"
                 "    def _refill(self) -> None:\n"
                 "        now = self.clock.time()\n"
-                "        # Bug: 时间差计算方向写反，且补充令牌后未限制不超过 capacity\n"
                 "        elapsed = self.last_refill - now\n"
                 "        if elapsed > 0:\n"
                 "            self.tokens = self.tokens + elapsed * self.refill_rate\n"
@@ -127,7 +126,7 @@ CASES: list[EvalCase] = [
         title="跨文件 JWT 过期边界与多受众校验 Bug",
         prompt=(
             "Fix the validation bugs in the 'auth' package so that all unit tests in "
-            "'tests/test_auth.py' pass. Call repo_map first to locate the auth modules, "
+            "'tests/test_auth.py' pass. Locate the relevant modules, "
             "fix the bugs, and verify with python -m unittest."
         ),
         files={
@@ -137,12 +136,10 @@ CASES: list[EvalCase] = [
                 "from .errors import AuthError\n\n"
                 "def check_expiry(payload: dict, now: int) -> None:\n"
                 "    exp = payload.get('exp')\n"
-                "    # Bug 1: 边界条件应为 now >= exp 时过期\n"
                 "    if exp is not None and now > exp:\n"
                 "        raise AuthError('Token expired')\n\n"
                 "def check_audience(payload: dict, expected_aud: str) -> None:\n"
                 "    aud = payload.get('aud')\n"
-                "    # Bug 2: aud 可能是 str 也可能是 list[str]\n"
                 "    if aud != expected_aud:\n"
                 "        raise AuthError('Invalid audience')\n"
             ),
