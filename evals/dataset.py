@@ -7,7 +7,7 @@
 
 # files：一个字典，左边是假文件名（如 limiter/bucket.py），右边是故意写错的代码（比如把时间差 now - last_refill 写反成了 last_refill - now）。
 
-# test_cmd：阅卷命令（python -m unittest tests/test_limiter.py）。
+# test_cmd：阅卷命令（python -m unittest discover -s tests -v）。
 
 # materialize_case()（布置考场）：考试前，把字典里的这几个假文件真正生成到硬盘上，变成一个能运行的 Python 小项目。
 from dataclasses import dataclass, field
@@ -117,7 +117,7 @@ CASES: list[EvalCase] = [
                 "    unittest.main()\n"
             ),
         },
-        test_cmd=["-m", "unittest", "tests/test_limiter.py"],
+        test_cmd=["-m", "unittest", "discover", "-s", "tests", "-v"],
         with_noise=True,
     ),
     EvalCase(
@@ -166,7 +166,7 @@ CASES: list[EvalCase] = [
                 "    unittest.main()\n"
             ),
         },
-        test_cmd=["-m", "unittest", "tests/test_auth.py"],
+        test_cmd=["-m", "unittest", "discover", "-s", "tests", "-v"],
         with_noise=True,
     ),
 ]
