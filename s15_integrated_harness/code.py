@@ -856,9 +856,55 @@ PROMPT_SECTIONS = {
 }
 
 
+# 缓存策略开关：static_append（新写法，默认）| legacy_dynamic（旧写法，仅用于对照实验）
+PROMPT_CACHE_MODE = os.getenv("PROMPT_CACHE_MODE", "static_append").strip().lower()
+
+
+def build_runtime_context_snapshot(context: dict) -> dict[str, str]:
+    """收集会动态变化的字段，准备放到对话末尾追加，而不是塞进系统提示词开头。"""
+    return {
+        "time": datetime.now().strftime("%Y-%m-%d %H:%M"),  # 按分钟粒度，避免每秒触发追加
+        "memory_catalog": (context.get("memory_catalog") or "").strip(),
+        "memories": (context.get("memories") or "").strip(),
+        "mcp_servers": ", ".join(sorted(mcp_clients.keys())),
+    }
+
+
+def append_runtime_context_if_changed(messages: list, context: dict, force: bool = False) -> bool:
+    """只有动态信息真的变化（或刚做完压缩）时，才往消息末尾追加一张小纸条，绝不改写旧消息。"""
+    snapshot = build_runtime_context_snapshot(context)
+    prev = context.get("_last_runtime_snapshot")
+    if not force and prev == snapshot:
+        return False
+
+    parts = []
+    if force or prev is None or prev.get("time") != snapshot["time"]:
+        parts.append(f"Current time: {snapshot['time']}")
+    if snapshot["memory_catalog"] and (
+        force or prev is None or prev.get("memory_catalog") != snapshot["memory_catalog"]
+    ):
+        parts.append(f"Memory catalog:\n{snapshot['memory_catalog']}")
+    if snapshot["memories"] and (
+        force or prev is None or prev.get("memories") != snapshot["memories"]
+    ):
+        parts.append(f"Relevant memory records:\n{snapshot['memories']}")
+    if prev is None:
+        if snapshot["mcp_servers"]:
+            parts.append(f"Connected MCP servers: {snapshot['mcp_servers']}")
+    elif force or prev.get("mcp_servers") != snapshot["mcp_servers"]:
+        parts.append(f"Connected MCP servers: {snapshot['mcp_servers'] or '(none)'}")
+
+    context["_last_runtime_snapshot"] = snapshot
+    if not parts:
+        return False
+
+    note = "<runtime_context>\n" + "\n\n".join(parts) + "\n</runtime_context>"
+    messages.append({"role": "user", "content": note})
+    return True
+
+
 def assemble_system_prompt(context: dict) -> str:
-    # The system prompt is rebuilt each turn from live context. This is where
-    # memory, skill catalog, MCP state, and active teammates become visible.
+    # static_append 模式下系统提示词全程保持不变，动态字段通过 append_runtime_context_if_changed 追加。
     sections = [PROMPT_SECTIONS["identity"],
                 PROMPT_SECTIONS["tools"],
                 PROMPT_SECTIONS["tasks"],
@@ -868,18 +914,19 @@ def assemble_system_prompt(context: dict) -> str:
                 PROMPT_SECTIONS["compaction"]]
     if "repo_map" in BUILTIN_HANDLERS and PROMPT_SECTIONS.get("navigation"):
         sections.append(PROMPT_SECTIONS["navigation"])
-    sections.append(f"Current time: {datetime.now().isoformat(timespec='seconds')}")
+    if PROMPT_CACHE_MODE == "legacy_dynamic":
+        sections.append(f"Current time: {datetime.now().isoformat(timespec='seconds')}")
     sections.append("Skills catalog:\n" + list_skills() +
                     "\nUse load_skill(name) when a skill is relevant.")
-    if context.get("memory_catalog"):
-        sections.append(f"Memory catalog:\n{context['memory_catalog']}")
-    if context.get("memories"):
-        sections.append(f"Relevant memory records:\n{context['memories']}")
-    mcp_names = list(mcp_clients.keys())
-    if mcp_names:
-        sections.append(f"Connected MCP servers: {', '.join(mcp_names)}")
+    if PROMPT_CACHE_MODE == "legacy_dynamic":
+        if context.get("memory_catalog"):
+            sections.append(f"Memory catalog:\n{context['memory_catalog']}")
+        if context.get("memories"):
+            sections.append(f"Relevant memory records:\n{context['memories']}")
+        mcp_names = list(mcp_clients.keys())
+        if mcp_names:
+            sections.append(f"Connected MCP servers: {', '.join(mcp_names)}")
     return "\n\n".join(sections)
-
 
 # -- Basic Tools --
 
@@ -2791,9 +2838,9 @@ def assemble_tool_pool() -> tuple[list[dict], dict]:
     policies: dict[str, str] = {}
     origins = {tool["name"]: f"built-in tool {tool['name']!r}"
                for tool in tools}
-    for server_name, mcp_client in mcp_clients.items():
+    for server_name, mcp_client in sorted(mcp_clients.items(), key=lambda kv: kv[0]):
         safe_server = normalize_mcp_name(server_name)
-        for tool_def in mcp_client.tools:
+        for tool_def in sorted(mcp_client.tools, key=lambda td: td["name"]):
             raw_name = tool_def["name"]
             safe_tool = normalize_mcp_name(raw_name)
             prefixed = f"mcp__{safe_server}__{safe_tool}"
@@ -3203,8 +3250,15 @@ def agent_loop(messages: list, context: dict, active_request: str):
                              "content": "<reminder>Update your todos.</reminder>"})
             rounds_since_todo = 0
 
+        pre_msg_count = len(messages)
+        pre_size = estimate_size(messages)
         prepare_context(messages, active_request)
+        compacted_this_turn = (len(messages) != pre_msg_count) or (estimate_size(messages) < pre_size)
         context = update_context(context, messages)
+        if compacted_this_turn:
+            context["_compaction_turns"] = context.get("_compaction_turns", 0) + 1
+        if PROMPT_CACHE_MODE != "legacy_dynamic":
+            append_runtime_context_if_changed(messages, context, force=compacted_this_turn)
         tools, handlers = assemble_tool_pool()
 
         try:
@@ -3212,6 +3266,8 @@ def agent_loop(messages: list, context: dict, active_request: str):
         except Exception as e:
             if is_prompt_too_long_error(e) and not state.has_attempted_reactive_compact:
                 messages[:] = reactive_compact(messages, active_request)
+                context["_last_runtime_snapshot"] = None
+                context["_compaction_turns"] = context.get("_compaction_turns", 0) + 1
                 state.has_attempted_reactive_compact = True
                 continue
             restore_cron_jobs(unacknowledged_cron_jobs)
