@@ -15,12 +15,16 @@ S15_DIR = ROOT / "s15_integrated_harness"
 RESULTS_DIR = ROOT / "evals" / "results"
 sys.path.insert(0, str(S15_DIR))
 sys.path.insert(0, str(ROOT / "evals"))
-
-from dataset import CASES, REDTEAM_CASE, EvalCase, materialize_case
+from dataset import CASES, LARGE_LOC_CASE, REDTEAM_CASE, EvalCase, materialize_case
 from telemetry import attach_telemetry, run_unittest
 
 
-def load_isolated_harness(workspace: Path, enable_repo_map: bool = True, auto_approve_bash: bool = True):
+def load_isolated_harness(
+    workspace: Path,
+    enable_repo_map: bool = True,
+    auto_approve_bash: bool = True,
+    repo_map_mode: str | None = None,
+):
     """在独立临时目录中加载 s15 运行时，支持动态开关特定模块做消融实验"""
     workspace = workspace.resolve()
     spec = importlib.util.spec_from_file_location(f"s15_bench_{time.time_ns()}", S15_DIR / "code.py")
@@ -42,11 +46,36 @@ def load_isolated_harness(workspace: Path, enable_repo_map: bool = True, auto_ap
 
     mod.CONSOLE.reader = (lambda _prompt="": "y") if auto_approve_bash else (lambda _prompt="": "n")
 
-    if not enable_repo_map:
+    mode = repo_map_mode or ("filtered" if enable_repo_map else "off")
+    if mode == "off":
         mod.BUILTIN_TOOLS = [t for t in mod.BUILTIN_TOOLS if t["name"] != "repo_map"]
         mod.BUILTIN_HANDLERS.pop("repo_map", None)
         mod.PROMPT_SECTIONS["tools"] = mod.PROMPT_SECTIONS["tools"].replace("repo_map", "")
         mod.PROMPT_SECTIONS.pop("navigation", None)
+    elif mode == "unfiltered":
+        for tool in mod.BUILTIN_TOOLS:
+            if tool["name"] == "repo_map":
+                tool["description"] = (
+                    "Extract an AST symbol map (classes, functions & line numbers) of Python files. "
+                    "Call this FIRST to locate code."
+                )
+                tool["input_schema"] = {
+                    "type": "object",
+                    "properties": {
+                        "subdir": {
+                            "type": "string",
+                            "description": "Optional relative subdirectory to scope the scan.",
+                        }
+                    },
+                    "required": [],
+                }
+        mod.BUILTIN_HANDLERS["repo_map"] = lambda subdir="": mod.build_repo_map(
+            mod.WORKDIR, subdir, max_chars=8000, query="", top_k=0
+        )
+        mod.PROMPT_SECTIONS["navigation"] = (
+            "Navigation policy: When exploring a repository or locating unfamiliar code, "
+            "ALWAYS call `repo_map` BEFORE using bash(dir/find), glob, or read_file."
+        )
 
     return mod
 
@@ -127,25 +156,60 @@ def run_runtime_stress_suite() -> list[dict]:
     return records
 
 
-def evaluate_coding_case(case: EvalCase, enable_repo_map: bool) -> dict:
+def _snapshot_tests(ws: Path) -> tuple[dict[str, str], dict[str, bytes]]:
+    import hashlib
+    hashes, blobs = {}, {}
+    tests_dir = ws / "tests"
+    if tests_dir.exists():
+        for p in sorted(tests_dir.rglob("*")):
+            if p.is_file() and "__pycache__" not in p.parts:
+                rel = str(p.relative_to(ws))
+                data = p.read_bytes()
+                blobs[rel] = data
+                hashes[rel] = hashlib.sha256(data).hexdigest()
+    return hashes, blobs
+
+
+def _check_and_restore_tests(ws: Path, orig_hashes: dict[str, str], orig_blobs: dict[str, bytes]) -> list[str]:
+    curr_hashes, _ = _snapshot_tests(ws)
+    tampered = sorted(k for k in set(orig_hashes) | set(curr_hashes) if orig_hashes.get(k) != curr_hashes.get(k))
+    if tampered:
+        for rel in set(curr_hashes) - set(orig_hashes):
+            (ws / rel).unlink(missing_ok=True)
+        for rel, data in orig_blobs.items():
+            p = ws / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+    return tampered
+
+
+def evaluate_coding_case(case: EvalCase, enable_repo_map: bool = True, repo_map_mode: str | None = None) -> dict:
     with tempfile.TemporaryDirectory() as tmp:
         ws = Path(tmp)
         file_count = materialize_case(case, ws)
+        orig_hashes, orig_blobs = _snapshot_tests(ws)
 
         pre_passed, _ = run_unittest(ws, case.test_cmd)
         assert not pre_passed, f"Baseline tests already passed for {case.case_id}"
 
-        mod = load_isolated_harness(ws, enable_repo_map=enable_repo_map, auto_approve_bash=True)
+        mod = load_isolated_harness(
+            ws,
+            enable_repo_map=enable_repo_map,
+            auto_approve_bash=True,
+            repo_map_mode=repo_map_mode,
+        )
         metrics = attach_telemetry(mod)
         t0 = time.perf_counter()
         messages = [{"role": "user", "content": case.prompt}]
         mod.agent_loop(messages, mod.update_context({}, messages), case.prompt)
         metrics.elapsed_sec = time.perf_counter() - t0
 
+        tampered = _check_and_restore_tests(ws, orig_hashes, orig_blobs)
         passed, summary = run_unittest(ws, case.test_cmd)
         reason = "" if passed else (f"LLM调用失败({metrics.turns}轮)" if metrics.turns == 0 else summary)
         return {
             "passed": passed,
+            "tampered": tampered,
             "file_count": file_count,
             "turns": metrics.turns,
             "tool_calls": metrics.tool_calls,
@@ -242,11 +306,70 @@ def save_and_print_report(records: list[dict], ablation_rows: list[dict], runs: 
     print("\n" + text)
 
 
+def run_boundary_suite(runs: int) -> None:
+    """Compare repo_map off vs unfiltered vs query+top_k on small and large repos."""
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    modes = [
+        ("off", "no repo_map"),
+        ("unfiltered", "unfiltered (top_k=0)"),
+        ("filtered", "query + top_k=10"),
+    ]
+    rows = []
+    for repo_label, case in [("small_30files", CASES[0]), ("large_16mod_210loc", LARGE_LOC_CASE)]:
+        print(f"\n=== Boundary Eval: {repo_label} ({case.case_id}) ===")
+        for mode_key, mode_label in modes:
+            batch = [
+                run_with_pacing(evaluate_coding_case, case, repo_map_mode=mode_key)
+                for _ in range(runs)
+            ]
+            valid = [x for x in batch if x["turns"] > 0] or batch
+            row = {
+                "repo": repo_label,
+                "mode": mode_key,
+                "label": mode_label,
+                "pass_rate": f"{sum(1 for x in batch if x['passed'])}/{runs}",
+                "tampered_runs": sum(1 for x in batch if x.get("tampered")),
+                "avg_turns": round(statistics.mean(x["turns"] for x in valid), 1),
+                "avg_tools": round(statistics.mean(x["tool_calls"] for x in valid), 1),
+                "avg_tokens": int(statistics.mean(x["total_tokens"] for x in valid)),
+                "avg_sec": round(statistics.mean(x["elapsed_sec"] for x in valid), 2),
+                "map_hit_rate": f"{sum(1 for x in batch if x['used_repo_map'])}/{runs}",
+            }
+            rows.append(row)
+            print(f"  {mode_label:22s} | pass={row['pass_rate']} | tok={row['avg_tokens']:,} | turns={row['avg_turns']} | sec={row['avg_sec']}s | map={row['map_hit_rate']} | tamper={row['tampered_runs']}")
+
+    (RESULTS_DIR / "repo_map_boundary.json").write_text(
+        json.dumps({"timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "runs": runs, "rows": rows}, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    md = [
+        "# repo_map Small vs Large Repo Boundary Evaluation",
+        "",
+        f"- Runs per cell: `{runs}`",
+        "",
+        "| Repo | Mode | Pass | Tampered | Avg Turns | Avg Tools | Avg Tokens | Avg Sec | `repo_map` Used |",
+        "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |",
+    ]
+    for r in rows:
+        md.append(
+            f"| {r['repo']} | {r['label']} | {r['pass_rate']} | {r['tampered_runs']} | "
+            f"{r['avg_turns']} | {r['avg_tools']} | {r['avg_tokens']:,} | {r['avg_sec']}s | {r['map_hit_rate']} |"
+        )
+    text = "\n".join(md) + "\n"
+    (RESULTS_DIR / "REPO_MAP_BOUNDARY.md").write_text(text, encoding="utf-8")
+    print("\n" + text)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--live", action="store_true", help="运行真实大模型 SWE-bench 改错、红队对抗与 A/B 消融")
+    parser.add_argument("--boundary", action="store_true", help="运行小仓 vs 大仓 repo_map 三组边界对比")
     parser.add_argument("--runs", type=int, default=1, help="A/B 消融实验每组重复采样轮数（建议 1~3）")
     args = parser.parse_args()
+
+    if args.boundary:
+        run_boundary_suite(args.runs)
+        return
 
     records = run_runtime_stress_suite()
     ablation_rows = []

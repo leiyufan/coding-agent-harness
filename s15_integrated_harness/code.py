@@ -851,7 +851,8 @@ PROMPT_SECTIONS = {
     ),
     "navigation": (
         "Navigation policy: When exploring a repository or locating unfamiliar code, "
-        "ALWAYS call `repo_map` BEFORE using bash(dir/find), glob, or read_file."
+        "ALWAYS call `repo_map` FIRST with `query` keywords from the task (or `subdir` if known) "
+        "BEFORE using bash(dir/find), glob, or read_file."
     ),
 }
 
@@ -2962,11 +2963,18 @@ def run_connect_mcp(name: str) -> str:
 # explicit so every added capability is visible in one place.
 BUILTIN_TOOLS = [
     {"name": "repo_map",
-     "description": "Extract an AST symbol map (classes, functions & line numbers) of Python files. Call this FIRST to locate code.",
+     "description": (
+         "Extract a compact AST symbol map (classes, functions & line numbers) of Python files. "
+         "Call this FIRST to locate code; pass `query` keywords to avoid dumping unrelated files."
+     ),
      "input_schema": {"type": "object",
                       "properties": {
                           "subdir": {"type": "string",
-                                     "description": "Optional relative subdirectory to scope the scan."}
+                                     "description": "Optional relative subdirectory to scope the scan."},
+                          "query": {"type": "string",
+                                    "description": "Space/snake/camelCase keywords to rank and filter relevant files."},
+                          "top_k": {"type": "integer",
+                                    "description": "Max files to return (default 10; 0 disables the cap)."}
                       },
                       "required": []}},
     {"name": "bash", "description": "Run a shell command.",
@@ -3152,7 +3160,7 @@ BUILTIN_HANDLERS = {
     "request_plan": run_request_plan, "review_plan": run_review_plan,
     "create_worktree": run_create_worktree,
     "connect_mcp": run_connect_mcp,
-    "repo_map": lambda subdir="": build_repo_map(WORKDIR, subdir),
+    "repo_map": lambda subdir="", query="", top_k=10: build_repo_map(WORKDIR, subdir, query=query, top_k=top_k),
 }
 
 

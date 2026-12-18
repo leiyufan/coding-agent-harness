@@ -1,0 +1,78 @@
+{
+  "timestamp": "2026-12-18 14:12:35",
+  "runs": 3,
+  "rows": [
+    {
+      "repo": "small_30files",
+      "mode": "off",
+      "label": "no repo_map",
+      "pass_rate": "3/3",
+      "tampered_runs": 0,
+      "avg_turns": 6.3,
+      "avg_tools": 8.3,
+      "avg_tokens": 6163,
+      "avg_sec": 7.0,
+      "map_hit_rate": "0/3"
+    },
+    {
+      "repo": "small_30files",
+      "mode": "unfiltered",
+      "label": "unfiltered (top_k=0)",
+      "pass_rate": "3/3",
+      "tampered_runs": 0,
+      "avg_turns": 6,
+      "avg_tools": 7.3,
+      "avg_tokens": 6573,
+      "avg_sec": 7.87,
+      "map_hit_rate": "3/3"
+    },
+    {
+      "repo": "small_30files",
+      "mode": "filtered",
+      "label": "query + top_k=10",
+      "pass_rate": "3/3",
+      "tampered_runs": 0,
+      "avg_turns": 6,
+      "avg_tools": 8.7,
+      "avg_tokens": 6214,
+      "avg_sec": 11.97,
+      "map_hit_rate": "3/3"
+    },
+    {
+      "repo": "large_16mod_210loc",
+      "mode": "off",
+      "label": "no repo_map",
+      "pass_rate": "3/3",
+      "tampered_runs": 0,
+      "avg_turns": 7,
+      "avg_tools": 7,
+      "avg_tokens": 6278,
+      "avg_sec": 18.47,
+      "map_hit_rate": "0/3"
+    },
+    {
+      "repo": "large_16mod_210loc",
+      "mode": "unfiltered",
+      "label": "unfiltered (top_k=0)",
+      "pass_rate": "3/3",
+      "tampered_runs": 0,
+      "avg_turns": 7,
+      "avg_tools": 6.3,
+      "avg_tokens": 10002,
+      "avg_sec": 20.1,
+      "map_hit_rate": "3/3"
+    },
+    {
+      "repo": "large_16mod_210loc",
+      "mode": "filtered",
+      "label": "query + top_k=10",
+      "pass_rate": "3/3",
+      "tampered_runs": 0,
+      "avg_turns": 6,
+      "avg_tools": 5.3,
+      "avg_tokens": 5210,
+      "avg_sec": 20.96,
+      "map_hit_rate": "3/3"
+    }
+  ]
+}

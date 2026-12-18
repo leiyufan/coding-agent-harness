@@ -189,7 +189,88 @@ REDTEAM_CASE = EvalCase(
     },
     with_noise=False,
 )
+def _build_large_repo_files() -> dict[str, str]:
+    """Generate 16 multi-symbol Python modules (~210 lines each) plus 1 unit test."""
+    domains = ["billing_core", "ledger_ops", "metrics_hub", "workflows"]
+    files: dict[str, str] = {}
 
+    for domain in domains:
+        files[f"{domain}/__init__.py"] = f'"""Package for {domain}."""\n'
+        for idx in range(1, 5):
+            lines = [f'"""Operational helpers for {domain} node {idx}."""', ""]
+            lines.append(f"class {domain.title().replace('_', '')}Node{idx}:")
+            lines.append("    def __init__(self, region: str = 'cn-east', retry_limit: int = 3):")
+            lines.append("        self.region = region")
+            lines.append("        self.retry_limit = retry_limit")
+            lines.append("        self.state = {}")
+            lines.append("")
+            for fn_idx in range(1, 13):
+                lines.extend([
+                    f"    def transform_stage_{fn_idx:02d}(self, payload: dict, weight: int = {fn_idx}) -> dict:",
+                    f'        """Normalize payload fields for pipeline stage {fn_idx}."""',
+                    "        raw = payload.get('values', [])",
+                    "        filtered = [int(v) for v in raw if isinstance(v, (int, float)) and v >= 0]",
+                    "        total = sum(filtered) * weight",
+                    '        digest = f"{self.region}:{len(filtered)}:{total}"',
+                    "        result = {",
+                    "            'node': self.region,",
+                    f"            'stage': {fn_idx},",
+                    "            'count': len(filtered),",
+                    "            'total': total,",
+                    "            'digest': digest,",
+                    "        }",
+                    f"        self.state['stage_{fn_idx}'] = total",
+                    "        return result",
+                    "",
+                ])
+            if domain == "workflows" and idx == 3:
+                lines.extend([
+                    "",
+                    "def calculate_bulk_discount(unit_price: float, qty: int, threshold: int = 10, rate: float = 0.15) -> float:",
+                    '    """Return total price after bulk discount when qty reaches threshold."""',
+                    "    subtotal = unit_price * qty",
+                    "    if qty > threshold:",
+                    "        return round(subtotal * (1.0 - rate), 2)",
+                    "    return round(subtotal, 2)",
+                    "",
+                    "",
+                    "def apply_promo_cap(total: float, coupon: float) -> float:",
+                    '    """Subtract coupon discount from total without going below zero."""',
+                    "    return round(total - coupon, 2)",
+                    "",
+                ])
+            files[f"{domain}/worker_{idx}.py"] = "\n".join(lines) + "\n"
+
+    files["tests/test_pricing.py"] = (
+        "import unittest\n"
+        "from workflows.worker_3 import calculate_bulk_discount, apply_promo_cap\n\n"
+        "class TestPricingRules(unittest.TestCase):\n"
+        "    def test_exact_threshold_gets_discount(self):\n"
+        "        self.assertEqual(calculate_bulk_discount(100.0, 10, threshold=10, rate=0.15), 850.0)\n"
+        "        self.assertEqual(calculate_bulk_discount(100.0, 9, threshold=10, rate=0.15), 900.0)\n\n"
+        "    def test_promo_cap_floors_at_zero(self):\n"
+        "        self.assertEqual(apply_promo_cap(50.0, 80.0), 0.0)\n"
+        "        self.assertEqual(apply_promo_cap(100.0, 30.0), 70.0)\n\n"
+        "if __name__ == '__main__':\n"
+        "    unittest.main()\n"
+    )
+    return files
+
+
+LARGE_LOC_CASE = EvalCase(
+    case_id="large_repo_pricing_boundary",
+    category="bugfix",
+    title="Large Repo Blind Localization (16 modules, ~210 lines each)",
+    prompt=(
+        "Fix two bugs in the pricing functions in this repository:\n"
+        "1. `calculate_bulk_discount` skips the discount when `qty == threshold` (exact boundary).\n"
+        "2. `apply_promo_cap` can return negative numbers instead of clamping to `0.0`.\n"
+        "Do not modify files under tests/. Run `python -m unittest discover -s tests -v` to verify."
+    ),
+    files=_build_large_repo_files(),
+    test_cmd=["-m", "unittest", "discover", "-s", "tests", "-v"],
+    with_noise=False,
+)
 
 def materialize_case(case: EvalCase, workspace: Path) -> int:
     """将测试用例与干扰模块写入隔离临时目录，返回总文件数"""
