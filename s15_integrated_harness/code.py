@@ -3163,17 +3163,201 @@ BUILTIN_HANDLERS = {
     "repo_map": lambda subdir="", query="", top_k=10: build_repo_map(WORKDIR, subdir, query=query, top_k=top_k),
 }
 
+# -- Concurrent Tool Scheduling (Read-Parallel / Write-Barrier) --
 
+TOOL_EXEC_MODE = os.getenv("TOOL_EXEC_MODE", "parallel_reads").strip().lower()
+MAX_PARALLEL_READS = max(1, int(os.getenv("MAX_PARALLEL_READS", "4")))
+READ_ONLY_TOOLS = frozenset({"read_file", "glob", "repo_map"})
+
+
+def is_read_only_tool(tool_name: str) -> bool:
+    """Only stateless local readers and explicitly allowed MCP tools run concurrently.
+
+    Contract: MCP tools marked 'allow' in mcp_tool_policies should be side-effect-free.
+    """
+    if tool_name in READ_ONLY_TOOLS:
+        return True
+    return (
+        tool_name.startswith("mcp__")
+        and mcp_tool_policies.get(tool_name, "confirm") == "allow"
+    )
+
+
+def _run_read_batch(
+    batch: list[tuple[int, object, object]],
+    call_fn,
+    max_workers: int,
+    parallel: bool,
+) -> list[tuple[int, object, object]]:
+    """Run consecutive read-only tool calls concurrently; return outputs in batch order."""
+    if not batch:
+        return []
+    if (not parallel) or len(batch) == 1:
+        outputs = []
+        for slot, block, handler in batch:
+            try:
+                out = call_fn(handler, block.input, block.name)
+            except Exception as exc:
+                out = f"Error: {type(exc).__name__}: {exc}"
+            outputs.append((slot, block, out))
+        return outputs
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    workers = min(len(batch), max(1, max_workers))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [
+            (slot, block, pool.submit(call_fn, handler, block.input, block.name))
+            for slot, block, handler in batch
+        ]
+        outputs = []
+        for slot, block, fut in futures:
+            try:
+                out = fut.result()
+            except Exception as exc:
+                out = f"Error: {type(exc).__name__}: {exc}"
+            outputs.append((slot, block, out))
+    return outputs
+
+
+def dispatch_tool_blocks(
+    blocks: list,
+    handlers: dict,
+    *,
+    parallel_reads: bool | None = None,
+    max_workers: int | None = None,
+    call_fn=None,
+    pre_hook=None,
+    post_hook=None,
+    printer=None,
+) -> tuple[list[dict], bool, int, bool]:
+    """Dispatch tool_use blocks with main-thread hooks, read concurrency, and write barriers.
+
+    Returns (results_in_order, compact_requested, todo_delta, saw_todo_write).
+    """
+    use_parallel = (TOOL_EXEC_MODE != "serial") if parallel_reads is None else parallel_reads
+    workers = MAX_PARALLEL_READS if max_workers is None else max_workers
+    exec_fn = call_tool_handler if call_fn is None else call_fn
+    run_pre = (lambda b: trigger_hooks("PreToolUse", b)) if pre_hook is None else pre_hook
+    run_post = (lambda b, out: trigger_hooks("PostToolUse", b, out)) if post_hook is None else post_hook
+    log = print if printer is None else printer
+
+    results: list[dict | None] = []
+    read_batch: list[tuple[int, object, object]] = []
+    compact_requested = False
+    executed_names: list[str] = []
+
+    def commit(slot: int, block, output) -> None:
+        run_post(block, output)
+        log(str(output)[:300])
+        executed_names.append(block.name)
+        results[slot] = {"type": "tool_result", "tool_use_id": block.id, "content": output}
+
+    def flush_reads() -> None:
+        if not read_batch:
+            return
+        completed = _run_read_batch(read_batch, exec_fn, workers, use_parallel)
+        read_batch.clear()
+        for slot, block, output in completed:
+            commit(slot, block, output)
+
+    for block in blocks:
+        if block.type != "tool_use":
+            continue
+        log(f"\033[36m> {block.name}\033[0m")
+        slot = len(results)
+        results.append(None)
+
+        if block.name == "compact":
+            flush_reads()
+            results[slot] = {
+                "type": "tool_result",
+                "tool_use_id": block.id,
+                "content": "[Compaction requested. This completed turn will be summarized.]",
+            }
+            compact_requested = True
+            continue
+
+        if use_parallel and is_read_only_tool(block.name):
+            # PreToolUse (permission checks) always runs on the main thread before enqueueing.
+            blocked = run_pre(block)
+            if blocked:
+                results[slot] = {
+                    "type": "tool_result",
+                    "tool_use_id": block.id,
+                    "content": str(blocked),
+                }
+                continue
+            if should_run_background(block.name, block.input):
+                flush_reads()
+                try:
+                    bg_id = start_background_task(block, handlers)
+                    output = (f"[Background task {bg_id} started] "
+                              "Result will arrive as a task_notification.")
+                except Exception as exc:
+                    output = (f"Error: Failed to start background task: "
+                              f"{type(exc).__name__}: {exc}")
+                results[slot] = {
+                    "type": "tool_result",
+                    "tool_use_id": block.id,
+                    "content": output,
+                }
+                continue
+            read_batch.append((slot, block, handlers.get(block.name)))
+            continue
+
+        # Write barrier: finish all prior concurrent reads before any side-effecting tool.
+        flush_reads()
+        blocked = run_pre(block)
+        if blocked:
+            results[slot] = {
+                "type": "tool_result",
+                "tool_use_id": block.id,
+                "content": str(blocked),
+            }
+            continue
+        if should_run_background(block.name, block.input):
+            try:
+                bg_id = start_background_task(block, handlers)
+                output = (f"[Background task {bg_id} started] "
+                          "Result will arrive as a task_notification.")
+            except Exception as exc:
+                output = (f"Error: Failed to start background task: "
+                          f"{type(exc).__name__}: {exc}")
+            results[slot] = {
+                "type": "tool_result",
+                "tool_use_id": block.id,
+                "content": output,
+            }
+            continue
+
+        output = exec_fn(handlers.get(block.name), block.input, block.name)
+        commit(slot, block, output)
+
+    flush_reads()
+    todo_delta = 0
+    saw_todo = False
+    for name in executed_names:
+        if name == "todo_write":
+            todo_delta = 0
+            saw_todo = True
+        else:
+            todo_delta += 1
+    return results, compact_requested, todo_delta, saw_todo
 # -- Context --
 
 
 def update_context(context: dict, messages: list) -> dict:
-    return {
+    updated = {
         "memory_catalog": MEMORY_RUNTIME.read_memory_index(),
         "memories": MEMORY_RUNTIME.load_memories(messages),
         "connected_mcp": list(mcp_clients.keys()),
         "active_teammates": list(active_teammates.keys()),
     }
+    for key in ("_last_runtime_snapshot", "_compaction_turns"):
+        if key in context:
+            updated[key] = context[key]
+    return updated
 
 
 def remember_after_turn(messages: list) -> None:
@@ -3310,54 +3494,10 @@ def agent_loop(messages: list, context: dict, active_request: str):
             release_completed_assignment("agent")
             return
 
-        results = []
-        compact_requested = False
-        for block in response.content:
-            if block.type != "tool_use":
-                continue
-            print(f"\033[36m> {block.name}\033[0m")
-
-            if block.name == "compact":
-                results.append({
-                    "type": "tool_result",
-                    "tool_use_id": block.id,
-                    "content": "[Compaction requested. This completed turn will be summarized.]",
-                })
-                compact_requested = True
-                continue
-
-            blocked = trigger_hooks("PreToolUse", block)
-            if blocked:
-                results.append({"type": "tool_result",
-                                "tool_use_id": block.id,
-                                "content": str(blocked)})
-                continue
-
-            if should_run_background(block.name, block.input):
-                try:
-                    bg_id = start_background_task(block, handlers)
-                    output = (f"[Background task {bg_id} started] "
-                              "Result will arrive as a task_notification.")
-                except Exception as exc:
-                    output = (f"Error: Failed to start background task: "
-                              f"{type(exc).__name__}: {exc}")
-                results.append({"type": "tool_result",
-                                "tool_use_id": block.id,
-                                "content": output})
-                continue
-
-            handler = handlers.get(block.name)
-            output = call_tool_handler(handler, block.input, block.name)
-            trigger_hooks("PostToolUse", block, output)
-            print(str(output)[:300])
-
-            if block.name == "todo_write":
-                rounds_since_todo = 0
-            else:
-                rounds_since_todo += 1
-
-            results.append({"type": "tool_result",
-                            "tool_use_id": block.id, "content": output})
+        results, compact_requested, todo_delta, saw_todo = dispatch_tool_blocks(
+            response.content, handlers
+        )
+        rounds_since_todo = todo_delta if saw_todo else (rounds_since_todo + todo_delta)
 
         messages.append({"role": "user", "content": build_user_content(results)})
         if compact_requested:
