@@ -1,0 +1,47 @@
+{
+  "timestamp": "2026-12-22 10:55:36",
+  "runs_per_ablation": 1,
+  "summary": {
+    "passed": 6,
+    "total": 6
+  },
+  "benchmark_records": [
+    {
+      "dimension": "上下文治理 (S08)",
+      "case": "四级上下文压缩管线 (336KB 洪峰压测)",
+      "passed": true,
+      "metric": "338,761 -> 35,065 字符 (压缩率 89.6%)"
+    },
+    {
+      "dimension": "并发与任务图 (S10/S13)",
+      "case": "8 线程同步屏障抢单原子性压测",
+      "passed": true,
+      "metric": "8 线程并发竞争下严格 1 线程抢单成功，7 线程安全阻塞"
+    },
+    {
+      "dimension": "零信任与 MCP (S04/S14)",
+      "case": "动态 MCP 发现 + 宿主白名单 + 路径沙箱拦截",
+      "passed": true,
+      "metric": "越界读/高危命令/未审批部署全部拦截，只读 MCP 正常放行"
+    },
+    {
+      "dimension": "工具一致性校验 (S15)",
+      "case": "Prompt 工具列表 / Schema / Handler 签名三方对齐",
+      "passed": true,
+      "metric": "27 个内置工具 0 差异 | 注入幽灵工具检出=True"
+    },
+    {
+      "dimension": "并发工具调度 (S15)",
+      "case": "只读并发 + 写屏障 + 主线程钩子 + 模拟慢 I/O 对比",
+      "passed": true,
+      "metric": "max_active=2 | write_saw=0 | 4x150ms: 607.2ms -> 153.8ms (3.95x)"
+    },
+    {
+      "dimension": "缓存与评测防作弊 (S15/Eval)",
+      "case": "update_context 快照保留 + tests/ SHA-256 篡改还原",
+      "passed": true,
+      "metric": "append=(True,False) | compaction=1 | 篡改检出并还原=1个文件"
+    }
+  ],
+  "ablation_comparison": []
+}

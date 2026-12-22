@@ -3344,6 +3344,67 @@ def dispatch_tool_blocks(
         else:
             todo_delta += 1
     return results, compact_requested, todo_delta, saw_todo
+
+
+DISPATCHER_SPECIAL_TOOLS = frozenset({"compact"})
+
+
+def validate_tool_consistency(
+    tools: list[dict] | None = None,
+    handlers: dict | None = None,
+    tools_prompt: str | None = None,
+) -> list[str]:
+    """Return consistency issues across tool schemas, handlers, and system prompt."""
+    import inspect
+
+    tool_list = BUILTIN_TOOLS if tools is None else tools
+    handler_map = BUILTIN_HANDLERS if handlers is None else handlers
+    prompt_text = PROMPT_SECTIONS.get("tools", "") if tools_prompt is None else tools_prompt
+
+    issues: list[str] = []
+    schema_by_name: dict[str, dict] = {}
+    for tool in tool_list:
+        name = tool.get("name", "")
+        if not name:
+            issues.append("Tool definition missing non-empty name")
+            continue
+        if name in schema_by_name:
+            issues.append(f"Duplicate tool schema: {name}")
+        schema_by_name[name] = tool
+
+    schema_names = set(schema_by_name)
+    handler_names = set(handler_map)
+
+    missing_handlers = sorted(schema_names - handler_names - DISPATCHER_SPECIAL_TOOLS)
+    if missing_handlers:
+        issues.append(f"Missing handlers for tools: {missing_handlers}")
+
+    unregistered_handlers = sorted(handler_names - schema_names)
+    if unregistered_handlers:
+        issues.append(f"Handlers without tool schemas: {unregistered_handlers}")
+
+    for name in sorted(schema_names & handler_names):
+        props = set(schema_by_name[name].get("input_schema", {}).get("properties", {}).keys())
+        params = set(inspect.signature(handler_map[name]).parameters.keys())
+        if props != params:
+            issues.append(
+                f"Param mismatch for '{name}': schema={sorted(props)} vs handler={sorted(params)}"
+            )
+
+    match = re.search(r"Available tools:\s*([^.]+)\.", prompt_text)
+    if match:
+        prompt_names = {item.strip() for item in match.group(1).split(",") if item.strip()}
+        builtin_schema_names = {n for n in schema_names if not n.startswith("mcp__")}
+        ghost_in_prompt = sorted(prompt_names - builtin_schema_names)
+        missing_in_prompt = sorted(builtin_schema_names - prompt_names)
+        if ghost_in_prompt:
+            issues.append(f"Prompt mentions unregistered tools: {ghost_in_prompt}")
+        if missing_in_prompt:
+            issues.append(f"Tools missing from prompt list: {missing_in_prompt}")
+
+    return issues
+
+
 # -- Context --
 
 
@@ -3546,6 +3607,9 @@ def async_event_loop(history: list, context: dict, session_state: dict):
 if __name__ == "__main__":
     CLI_ACTIVE = True
     start_runtime_services()
+    tool_issues = validate_tool_consistency()
+    if tool_issues:
+        print(f"\033[33m[WARN] tool registry mismatch: {tool_issues}\033[0m")
     print("s15: integrated harness")
     print("Enter a question, press Enter to send. Type q to quit.\n")
     history = []

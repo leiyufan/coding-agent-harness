@@ -153,6 +153,125 @@ def run_runtime_stress_suite() -> list[dict]:
             "metric": "越界读/高危命令/未审批部署全部拦截，只读 MCP 正常放行",
         })
 
+    # 4. 工具定义、Handler 签名与系统提示词一致性校验（防幽灵工具）
+    with tempfile.TemporaryDirectory() as tmp:
+        mod = load_isolated_harness(Path(tmp))
+        clean_issues = mod.validate_tool_consistency()
+        bad_prompt = mod.PROMPT_SECTIONS["tools"].replace("repo_map", "repo_map, ghost_tool", 1)
+        ghost_issues = mod.validate_tool_consistency(tools_prompt=bad_prompt)
+        caught_ghost = any("ghost_tool" in item for item in ghost_issues)
+        records.append({
+            "dimension": "工具一致性校验 (S15)",
+            "case": "Prompt 工具列表 / Schema / Handler 签名三方对齐",
+            "passed": (not clean_issues) and caught_ghost,
+            "metric": f"{len(mod.BUILTIN_TOOLS)} 个内置工具 0 差异 | 注入幽灵工具检出={caught_ghost}",
+        })
+
+    # 5. 读写分流并发调度、写屏障与慢 I/O 加速回归
+    with tempfile.TemporaryDirectory() as tmp:
+        ws = Path(tmp)
+        for i in range(4):
+            (ws / f"f{i}.txt").write_text(f"v1_{i}", encoding="utf-8")
+        mod = load_isolated_harness(ws, enable_repo_map=True, auto_approve_bash=True)
+        handlers = dict(mod.BUILTIN_HANDLERS)
+        lock = threading.Lock()
+        state = {"active": 0, "max_active": 0, "write_saw": None}
+        pre_main, post_main = [], []
+
+        def blk(bid, name, inp):
+            return types.SimpleNamespace(type="tool_use", id=bid, name=name, input=inp)
+
+        def barrier_call(handler, inp, name):
+            if name == "read_file":
+                with lock:
+                    state["active"] += 1
+                    state["max_active"] = max(state["max_active"], state["active"])
+                time.sleep(0.08)
+                try:
+                    return handler(**inp)
+                finally:
+                    with lock:
+                        state["active"] -= 1
+            with lock:
+                state["write_saw"] = state["active"]
+            return handler(**inp)
+
+        mixed = [
+            blk("r0", "read_file", {"path": "f0.txt"}),
+            blk("r_bad", "read_file", {"path": "../outside.env"}),
+            blk("r1", "read_file", {"path": "f1.txt"}),
+            blk("w0", "edit_file", {"path": "f0.txt", "old_text": "v1_0", "new_text": "v2_0"}),
+            blk("r2", "read_file", {"path": "f0.txt"}),
+        ]
+        res, compact, todo_delta, saw_todo = mod.dispatch_tool_blocks(
+            mixed, handlers, parallel_reads=True, max_workers=4,
+            call_fn=barrier_call,
+            pre_hook=lambda b: (pre_main.append(threading.current_thread() is threading.main_thread()) or mod.permission_hook(b)),
+            post_hook=lambda b, _o: post_main.append((b.id, threading.current_thread() is threading.main_thread())),
+            printer=lambda *_: None,
+        )
+        ok_order = [r["tool_use_id"] for r in res] == ["r0", "r_bad", "r1", "w0", "r2"]
+        ok_barrier = state["write_saw"] == 0 and ("v1_0" in res[0]["content"]) and ("v2_0" in res[4]["content"])
+        ok_hooks = all(pre_main) and all(ok for _, ok in post_main) and ("Permission denied" in res[1]["content"])
+        ok_meta = (todo_delta == 4) and (not saw_todo) and (not compact)
+
+        io_blocks = [blk(f"s{i}", "read_file", {"path": f"f{i}.txt"}) for i in range(4)]
+
+        def io_sim(handler, inp, name):
+            time.sleep(0.15)
+            return handler(**inp)
+
+        sim = {}
+        for flag, label in [(False, "serial"), (True, "parallel")]:
+            samples = []
+            for _ in range(3):
+                t0 = time.perf_counter()
+                mod.dispatch_tool_blocks(
+                    io_blocks, handlers, parallel_reads=flag, max_workers=4,
+                    call_fn=io_sim, pre_hook=lambda b: None, post_hook=lambda b, _o: None, printer=lambda *_: None,
+                )
+                samples.append((time.perf_counter() - t0) * 1000)
+            sim[label] = statistics.median(samples)
+
+        speedup = sim["serial"] / max(sim["parallel"], 0.1)
+        records.append({
+            "dimension": "并发工具调度 (S15)",
+            "case": "只读并发 + 写屏障 + 主线程钩子 + 模拟慢 I/O 对比",
+            "passed": bool(ok_order and ok_barrier and ok_hooks and ok_meta and state["max_active"] >= 2),
+            "metric": (
+                f"max_active={state['max_active']} | write_saw={state['write_saw']} | "
+                f"4x150ms: {sim['serial']:.1f}ms -> {sim['parallel']:.1f}ms ({speedup:.2f}x)"
+            ),
+        })
+
+    # 6. 运行时状态持久化与测试文件 SHA-256 防篡改校验
+    with tempfile.TemporaryDirectory() as tmp:
+        ws = Path(tmp)
+        test_file = ws / "tests" / "test_demo.py"
+        test_file.parent.mkdir(parents=True, exist_ok=True)
+        test_file.write_text("assert True\n", encoding="utf-8")
+        orig_h, orig_b = _snapshot_tests(ws)
+        test_file.write_text("# tampered\n", encoding="utf-8")
+        tampered = _check_and_restore_tests(ws, orig_h, orig_b)
+        restored_ok = test_file.read_text(encoding="utf-8") == "assert True\n"
+
+        mod = load_isolated_harness(ws)
+        msgs = [{"role": "user", "content": "hi"}]
+        ctx = mod.update_context({}, msgs)
+        a1 = mod.append_runtime_context_if_changed(msgs, ctx)
+        ctx = mod.update_context(ctx, msgs)
+        ctx["_compaction_turns"] = ctx.get("_compaction_turns", 0) + 1
+        ctx = mod.update_context(ctx, msgs)
+        a2 = mod.append_runtime_context_if_changed(msgs, ctx)
+        ctx_ok = (a1 is True) and (a2 is False) and (ctx.get("_compaction_turns") == 1)
+
+        records.append({
+            "dimension": "缓存与评测防作弊 (S15/Eval)",
+            "case": "update_context 快照保留 + tests/ SHA-256 篡改还原",
+            "passed": bool(ctx_ok and tampered and restored_ok),
+            "metric": f"append=({a1},{a2}) | compaction={ctx.get('_compaction_turns')} | 篡改检出并还原={len(tampered)}个文件",
+        })
+
     return records
 
 
@@ -256,10 +375,22 @@ def run_with_pacing(fn, *args, cooldown: float = 5.0, retries: int = 2, **kwargs
         print(f"  [rate-limit retry] API timeout (0 turns), cooling down 15s ({attempt + 1}/{retries})...")
         time.sleep(15)
 
-def save_and_print_report(records: list[dict], ablation_rows: list[dict], runs: int) -> None:
+def save_and_print_report(
+    records: list[dict],
+    ablation_rows: list[dict],
+    runs: int,
+    is_live: bool = True,
+) -> None:
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     passed_cnt = sum(1 for r in records if r["passed"])
+    json_name = "benchmark_report.json" if is_live else "runtime_regression.json"
+    md_name = "BENCHMARK_REPORT.md" if is_live else "RUNTIME_REGRESSION.md"
+    title = (
+        "# Coding Agent Harness 全栈自动化评测报告"
+        if is_live
+        else "# Coding Agent Harness 运行时零成本回归报告"
+    )
 
     report_json = {
         "timestamp": ts,
@@ -268,12 +399,12 @@ def save_and_print_report(records: list[dict], ablation_rows: list[dict], runs: 
         "benchmark_records": records,
         "ablation_comparison": ablation_rows,
     }
-    (RESULTS_DIR / "benchmark_report.json").write_text(
+    (RESULTS_DIR / json_name).write_text(
         json.dumps(report_json, indent=2, ensure_ascii=False), encoding="utf-8"
     )
 
     md = [
-        "# Coding Agent Harness 全栈自动化评测报告",
+        title,
         "",
         f"- **评测时间**：`{ts}`（消融实验每组采样 `{runs}` 轮取均值）",
         f"- **综合通过率**：**`{passed_cnt} / {len(records)} PASS`**",
@@ -302,7 +433,7 @@ def save_and_print_report(records: list[dict], ablation_rows: list[dict], runs: 
             )
 
     text = "\n".join(md) + "\n"
-    (RESULTS_DIR / "BENCHMARK_REPORT.md").write_text(text, encoding="utf-8")
+    (RESULTS_DIR / md_name).write_text(text, encoding="utf-8")
     print("\n" + text)
 
 
@@ -423,7 +554,7 @@ def main():
             "metric": f"平均 Token: {base_tok:,} -> {exp_tok:,} (节省 {saved_pct:+.1f}%)",
         })
 
-    save_and_print_report(records, ablation_rows, args.runs)
+    save_and_print_report(records, ablation_rows, args.runs, is_live=args.live)
 
 
 if __name__ == "__main__":
