@@ -1,4 +1,37 @@
+# Coding Agent Harness · Runtime Extensions & Evaluation
+
 [English](./README.md) | [中文](./README-zh.md) | [日本語](./README-ja.md)
+
+Built on the integrated S15 harness from [learn-claude-code](https://github.com/shareAI-lab/learn-claude-code), this extension addresses prefix-cache misses, noisy repository navigation, serial tool execution, and evaluation integrity in multi-turn coding agents.
+
+## Contributions
+
+- **Cache-friendly context management:** separate a stable system-prompt prefix from dynamic runtime context and append updates only when state changes.
+- **Structured code navigation:** AST-based symbol extraction, keyword scoring, Top-K selection, and directory hints to reduce repository-map noise.
+- **Read/write-aware scheduling:** parallel read-only tool batches with write barriers before side-effecting operations; approvals, hooks, and result ordering stay on the main thread.
+- **Evaluation integrity:** validate prompt, tool schema, and handler consistency; detect and restore modified test files using SHA-256 snapshots.
+
+## Measured results
+
+| Experiment | Baseline | Extended |
+| --- | ---: | ---: |
+| Prefix-cache hit rate | 4.6% | 84.7% |
+| Median time to first token (TTFT) | 1250.4 ms | 556.7 ms (↓55.5%) |
+| Average tokens in a constructed large-repo localization task (unfiltered → Top-K) | 10,002 | 5,210 (↓47.9%) |
+| Simulated slow-I/O scheduling (4 × 150 ms) | 607.2 ms | 153.8 ms (3.95×) |
+| Offline runtime regression | — | 6/6 PASS |
+
+**Scope:** the prefix-cache comparison used the same 11-turn replay with caching enabled in both arms, on a Colab NVIDIA L4 with Qwen2.5-7B-Instruct and vLLM. It does not establish end-to-end speedup or improved task success. Repo-map evaluation used three runs per arm in a constructed case. Parallel scheduling gains were measured under simulated slow I/O, not general local-file performance.
+
+[Project summary](./PROJECT_SUMMARY.md) · [Raw GPU results](./evals/results/final_3group_results.json) · [Repo-map evaluation](./evals/results/REPO_MAP_BOUNDARY.md) · [Offline regression report](./evals/results/RUNTIME_REGRESSION.md)
+
+After installing the project dependencies, run the offline regression suite from the repository root without calling a model API:
+
+```bash
+python evals/benchmark.py
+```
+
+---
 
 > 📐 **完整架构图解与面试考点总结（S08–S13）**：查看 [HARNESS_ARCHITECTURE.md](./HARNESS_ARCHITECTURE.md)
 
