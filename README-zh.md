@@ -1,6 +1,39 @@
-# Learn Claude Code -- 真正的 Agent Harness 工程
+# Coding Agent Harness · 运行时优化与量化评测
 
 [English](./README.md) | [中文](./README-zh.md) | [日本語](./README-ja.md)
+
+基于 [learn-claude-code](https://github.com/shareAI-lab/learn-claude-code) 的 S15 综合 Harness，针对多轮 Coding Agent 的前缀缓存失效、代码导航噪声、工具串行等待及评测可信度问题进行运行时改造。
+
+## 本仓库的主要扩展
+
+- **缓存友好的上下文管理**：将系统提示词静态前缀与动态运行时信息分离，仅在状态变化时追加上下文。
+- **结构化代码导航**：基于 AST 提取符号，使用关键词评分、Top-K 筛选及目录提示控制 Repo Map 噪声与上下文开销。
+- **读写分流调度**：只读工具批次并发，副作用工具前设置写屏障；审批、钩子及结果回填保留在主线程。
+- **可验证的评测机制**：增加 Prompt、Tool Schema、Handler 一致性检查，使用 SHA-256 快照检测并恢复被改动的测试文件。
+
+## 实验结果
+
+| 实验 | 基线 | 改造后 |
+| --- | ---: | ---: |
+| 前缀缓存命中率 | 4.6% | 84.7% |
+| 首 token 延迟中位数（TTFT） | 1250.4 ms | 556.7 ms（↓55.5%） |
+| 大仓盲定位平均 Token（无过滤 → Top-K） | 10,002 | 5,210（↓47.9%） |
+| 模拟慢 I/O 调度（4 × 150 ms） | 607.2 ms | 153.8 ms（3.95×） |
+| 离线运行时回归 | — | 6/6 PASS |
+
+**实验边界**：缓存数据来自 Colab NVIDIA L4、Qwen2.5-7B-Instruct、vLLM 上同一条 11 轮请求的缓存开启对照；不代表端到端提速或任务通过率提升。Repo Map 数据来自构造的大仓场景（每组 3 次）；并发收益来自模拟慢 I/O，真实本地小文件读写几乎持平。
+
+[项目完整总结](./PROJECT_SUMMARY.md) · [GPU 原始实验数据](./evals/results/final_3group_results.json) · [Repo Map 边界评测](./evals/results/REPO_MAP_BOUNDARY.md) · [离线回归报告](./evals/results/RUNTIME_REGRESSION.md)
+
+已安装项目依赖后，可在仓库根目录运行不调用模型 API 的回归测试：
+
+```bash
+python evals/benchmark.py
+```
+
+---
+
+# Learn Claude Code -- 真正的 Agent Harness 工程
 
 > 📐 **完整架构图解与面试考点总结（S08–S13）**：查看 [HARNESS_ARCHITECTURE.md](./HARNESS_ARCHITECTURE.md)
 
